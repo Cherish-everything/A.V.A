@@ -106,7 +106,7 @@ if __name__ == "__main__":
     engine = QQmlApplicationEngine()
     engine.rootContext().setContextProperty("backend", backend)
 
-    engine.load(str(Path(__file__).parent / "test.qml"))
+    engine.load(str(Path(__file__).parent / "orb.qml"))
     if not engine.rootObjects():
         sys.exit(-1)
 

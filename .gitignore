@@ -18,7 +18,6 @@ Others/
 ava_sandbox/
 *.mp4
 
-
 # virtual environments and caches
 env/
 venv/
@@ -38,3 +37,10 @@ dist/
 .idea/
 *.mp3
 scan_*.png
+
+# Others
+launch.bat
+*.ico
+*.Ink
+test.qml
+test.py
