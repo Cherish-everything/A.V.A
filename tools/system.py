@@ -1,6 +1,8 @@
 import sys
 import subprocess
 import platform
+import shutil
+import winreg
 from pathlib import Path
 from registry.registry import tool
 
@@ -29,36 +31,41 @@ def system_maintenance() -> str:
 @tool(scope="app.launch", risk="read")
 def launch_system_application(app_name: str) -> str:
     """
-    Dynamically launches an application by passing its name 
-    directly to the host operating system shell execution engine.
+    Dynamically launches an application by searching system paths, 
+    registry App Paths, or invoking OS shell execution directly.
     """
     try:
         clean_app = app_name.lower().strip()
         current_os = platform.system()
 
         if current_os == "Windows":
-            WINDOWS_STORE_APPS = {
-                "spotify": "spotify:",
-                "whatsapp": "whatsapp:",
-                "teams": "msteams:",
-                "obsidian": "obsidian:",
-                "inkscape": "inkscape:",
-                "davinci resolve": "davinci resolve:",
-                "freecad": "freecad:",
-                "obs studio": "obs studio:"
-            }
-            
-            if clean_app in WINDOWS_STORE_APPS:
-                target_command = WINDOWS_STORE_APPS[clean_app]
-            else:
-                target_command = clean_app
-
+            if shutil.which(clean_app):
+                subprocess.Popen(clean_app, shell=True)
+                return f"Launched application via PATH: '{clean_app}"
+            app_paths_key = r"SOFTWARE\Microsoft\Windows\CurrentVersion\App Paths"
+            try:
+                with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, app_paths_key) as hkey:
+                    index =0
+                    while True:
+                        try:
+                            subkey_name = winreg.EnumKey(hkey, index)
+                            if clean_app in subkey_name.lower():
+                                with winreg.OpenKey(hkey, subkey_name) as subkey:
+                                    exe_path = winreg.QueryValue(subkey, "")
+                                    subprocess.Popen(f'start "" "{exe_path}"', shell=True)
+                                    return f"Launched application via Registry App Paths: '{subkey_name}'."
+                        except OSError:
+                            break
+                        index += 1
+            except Exception:
+                pass
+            target_command = clean_app if ":" in clean_app else f"{clean_app}:"
             subprocess.Popen(f'start "" "{target_command}"', shell=True)
-            return f"Launched application: '{target_command}'."
+            return f"Attempted dynamic launch for: '{app_name}'."
 
         elif current_os == "Darwin":
             subprocess.Popen(["open", "-a", app_name])
-            return f"Launched application:'{app_name}'."
+            return f"Launched application: '{app_name}'."
 
         else:
             return f"Host OS environment '{current_os}' is currently unsupported."
