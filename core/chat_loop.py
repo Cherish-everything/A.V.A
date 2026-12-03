@@ -5,6 +5,7 @@ from core.llm import chat, strip_thinking
 from core.prompt import build_system, reminder
 from core.lint import lint_fix
 from core.timeutil import now
+from core.memory import wri
 from registry import broker
 from registry.permission import CHAT_GRANT, schemas_for
 from core.config import TELEGRAM_BOT_TOKEN, TELEGRAM_CHAT_ID
@@ -64,6 +65,34 @@ def shorten_if_needed(text, user_prompt, tier):
     ], tier="fast")
     return strip_thinking(resp.choices[0].message.content or text)
 
+def proactive_turn(event_description: str, history: list, memory_text: str = "", is_afk: bool = is_afk) -> str | None:
+    """Runs a normal LLM turn triggered by a system/background event, 
+    appending the message to chat history and persisting it to chat_history.jsonl."""
+    system_trigger = (
+        f"[PROACTIVE SYSTEM TRIGGER — The user did not message you; you are initiating contact "
+        f"because of this event: {event_description}. Speak naturally and concisely to the user.]"
+    )
+    
+    response = reply(system_trigger, history, memory_text=memory_text, is_afk=is_afk)
+    
+    if response:
+        user_msg = f"[System Event: {event_description}]"
+        history.append({"role": "user", "content": user_msg})
+        history.append({"role": "assistant", "content": response})
+        
+        # Persist the proactive turn to chat_history.jsonl on disk
+        try:
+            chat_log_write({
+                "time": time.strftime("%Y-%m-%d %H:%M:%S"),
+                "messages": [
+                    {"role": "user", "content": user_msg},
+                    {"role": "assistant", "content": response}
+                ]
+            })
+        except Exception as e:
+            print(f"Failed to write proactive log: {e}")
+        
+    return response
 
 def reply(user_prompt, history, memory_text="", cancelled=lambda: False, is_afk=is_afk):
     context = f"Current time: {now()}"

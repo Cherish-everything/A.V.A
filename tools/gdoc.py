@@ -203,37 +203,46 @@ def create_google_doc(title: str, content: str = "", account_type: str = "person
 
 @tool(scope="docs.read", risk="read")
 def read_google_doc(doc: str = "", account_type: str = "personal") -> dict:
-    """Read a Google Doc that A.V.A created. doc is its id or some words from its title. Leave doc empty to list
-    the documents I've made, newest first. I can only read documents I created myself."""
+    """Read the full content of a Google Doc created by A.V.A., formatted as Markdown
+    (# Heading, ## Subheading, - bullet) so it can be inspected or edited."""
     try:
         account = _account(account_type)
         drive, docs = _services(account)
-        if not (doc or "").strip():
-            mine = _find_mine(drive, "")
-            return {"count": len(mine), "documents": [{"id": d["id"], "name": d["name"],
-                                                       "modified": d["modifiedTime"][:10]} for d in mine]}
         meta, problem = _resolve(drive, doc)
         if problem:
             return problem
-        text = _doc_text(docs.documents().get(documentId=meta["id"]).execute()).strip()
-        out = {"name": meta["name"], "link": meta.get("webViewLink"), "text": text[:READ_CHARS],
-               "truncated": len(text) > READ_CHARS}
-        if not text:
-            out["note"] = "The document is empty."
-        return out
-    except ValueError as e:
-        return {"error": str(e)}
-    except PermissionError as e:
-        return {"error": str(e)}
+
+        docs_data = docs.documents().get(documentId=meta["id"]).execute()
+        lines = []
+        for el in docs_data.get("body", {}).get("content", ""):
+            para = el.get("paragraph")
+            if not para:
+                continue
+            text = "".join(e.get("textRun", {}).get("content", "") for r in para.get("elements", []))
+            if not text:
+                continue
+
+            style = para.get("paragraphStyle", {}).get("namedStyleType", "")
+            if style == "HEADING_1":
+                lines.append(f"# {text}")
+            elif style == "HEADING_2":
+                lines.append(f"## {text}")
+            elif style == "HEADING_3":
+                lines.append(f"### {text}")
+            elif "bullet" in para:
+                lines.append(f"- {text}")
+            else:
+                lines.append(text)
+        return {"ok": True, "title": meta["name"], "content": "\n".join(lines), "link": meta.get("webViewLink")}
     except Exception as e:
         return {"error": _friendly(e)}
 
 
-@tool(scope="docs.append", risk="additive")
-def append_to_google_doc(doc: str, content: str, account_type: str = "personal") -> dict:
-    """Add text to the END of a Google Doc that A.V.A created (doc is its id or words from its title).
-    content may use simple markdown ("# Heading", "- bullet"). Nothing already in the document is changed or
-    removed. I can only add to documents I created myself."""
+@tool(scope="docs.write", risk="additive")
+def write_google_doc(doc: str, content: str, mode:str, account_type: str = "personal") -> dict:
+    """Full write control over a Google Doc created by A.V.A. (supports `# Heading`, `## Subheading`, `- bullet`).
+    - mode='overwrite' (default): Replaces the entire document (use after reading to restructure, edit, or insert into lists).
+    - mode='append': Adds content strictly to the end of the document."""
     try:
         account = _account(account_type)
         content = (content or "")[:MAX_CHARS]
@@ -243,11 +252,45 @@ def append_to_google_doc(doc: str, content: str, account_type: str = "personal")
         meta, problem = _resolve(drive, doc)
         if problem:
             return problem
+
+        if mode == "overwrite":
+            doc_data = docs.documents().get(documentId=meta["id"], fields="body.content(startIndex, endIndex)").execute()
+
+            body_content = doc_data.get("body", {}).get("content", [])
+            end_index = body_content[-1]["endIndex"] if body_content else 1
+            if end_index > 2:
+                docs.documents().batchUpdate(documentId=meta["id"],
+                                             body={"requests": [{"deleteContentRange": {"range": {"startIndex": 1, "endIndex": end_index - 1}}}]}).execute()
+                
         _write(docs, meta["id"], content)
-        return {"ok": True, "added_to": meta["name"], "link": meta.get("webViewLink")}
-    except ValueError as e:
-        return {"error": str(e)}
-    except PermissionError as e:
-        return {"error": str(e)}
+        return {"ok": True, "mode": mode, "doc": meta["name"], "link": meta.get("webViewLink")}
+    except Exception as e:
+        return {"error": _friendly(e)}
+
+@tool(scope="docs.write", risk="additive")
+def rename_google_doc(doc:str, new_title:str, account_type: str = "personal") -> dict:
+    """Rename a google doc created by A.V.A. (does not change its content)."""
+    try:
+        account = _account(account_type)
+        drive, _ = _services(account)
+        meta, problem = _resolve(drive, doc)
+        if problem:
+            return problem
+        updated = drive.files().update(fileId=meta["id"], body={"name": new_title.strip()}, fields= "id, name, webViewLink").execute()
+        return {"ok": True, "new_title": updated["name"], "link": updated.get("webViewLink")}
+    except Exception as e:
+        return {"error": _friendly(e)}
+
+@tool(scope="docs.delete", risk="destructive")
+def delete_google_doc(doc:str, account_type: str = "personal") -> dict:
+    """Move a Google Doc created by A.V.A. to Google Drive Trash (recoverable for 30 days)."""
+    try:
+        account = _account(account_type)
+        drive, _ = _services(account)
+        meta, problem = _resolve(drive, doc)
+        if problem:
+            return problem
+        drive.files().delete(fileId=meta["id"], body={"trashed": True}).execute()
+        return {"ok": True, "trashed": meta["name"]}
     except Exception as e:
         return {"error": _friendly(e)}

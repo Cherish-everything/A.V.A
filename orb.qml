@@ -293,6 +293,7 @@ Window {
                 font.pixelSize: 14
                 elide: Text.ElideRight
                 color: '#c8e6fe'
+                text: "Listening..."
             }
 
             // Rounded TextField
