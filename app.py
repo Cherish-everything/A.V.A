@@ -91,7 +91,7 @@ class AvaDaemon(QObject):
                     if 0 <= time_diff <= 60 and event_id not in self._notified_events:
                         self._notified_events.add(event_id)
                         summary = ev.get("summary", "No Title")
-                        self.proactiveAlertReady.emit(f"Heads up! '{summary}' starts in about {int(time_diff)} minutes. Would you like me to do anything for you?")
+                        self.proactiveAlertReady.emit(f"Heads up! '{summary}' starts in about {int(time_diff)} minutes.")
 
             except Exception as e:
                 print(f"[Daemon Error] Calendar check failed for '{account}': {e}")

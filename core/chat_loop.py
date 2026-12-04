@@ -1,11 +1,12 @@
 import json
 import re
 import requests
+import time
 from core.llm import chat, strip_thinking
 from core.prompt import build_system, reminder
 from core.lint import lint_fix
 from core.timeutil import now
-from core.memory import wri
+from core.memory import chat_log_write
 from registry import broker
 from registry.permission import CHAT_GRANT, schemas_for
 from core.config import TELEGRAM_BOT_TOKEN, TELEGRAM_CHAT_ID
