@@ -60,10 +60,11 @@ class AvaDaemon(QObject):
 
     def _poll_loop(self):
         """Runs continuously in the background, checking for upcoming events and sending notifications."""
+        time.sleep(30)
         while self._running:
             try:
                 now = datetime.now().astimezone()
-                self._check_calendar_events(now)  # FIXED: Corrected spelling to match method name
+                self._check_calendar_events(now)
                 self._check_script_triggers()
             except Exception as e:
                 print(f"Error in background loop: {e}")
@@ -72,12 +73,10 @@ class AvaDaemon(QObject):
     def _check_calendar_events(self, current_time):
         """Checks for upcoming events and sends notifications if any are found."""
         today_date = current_time.date()
-        print(f"[Daemon] Polling calendars for date: {today_date}...") # DEBUG
         
         for account in ACCOUNTS:
             try:
                 events = get_calendar_events_for_date(today_date, account)
-                print(f"[Daemon] Found {len(events)} events for account: {account}") # DEBUG
                 
                 for ev in events:
                     start_str = (ev.get("start") or {}).get("dateTime")
@@ -88,10 +87,10 @@ class AvaDaemon(QObject):
                     time_diff = (event_start - current_time).total_seconds() / 60  # in minutes
 
                     event_id = ev.get("id")
-                    if 0 <= time_diff <= 60 and event_id not in self._notified_events:
+                    if 0 <= time_diff <= 20 and event_id not in self._notified_events:
                         self._notified_events.add(event_id)
                         summary = ev.get("summary", "No Title")
-                        self.proactiveAlertReady.emit(f"Heads up! '{summary}' starts in about {int(time_diff)} minutes.")
+                        self.proactiveAlertReady.emit(f"Remind user: '{summary}' starts in about {int(time_diff)} minutes. Mention '{summary}' when notifying User.")
 
             except Exception as e:
                 print(f"[Daemon Error] Calendar check failed for '{account}': {e}")

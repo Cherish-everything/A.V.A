@@ -3,6 +3,7 @@ import asyncio
 import requests
 from telegram.ext import ApplicationBuilder, ContextTypes, MessageHandler, CommandHandler, filters 
 import json
+import re
 from pathlib import Path
 from core.config import TELEGRAM_BOT_TOKEN, TELEGRAM_CHAT_ID, AVA_VAULT
 from core.timeutil import today
@@ -13,23 +14,27 @@ OUTPUT_DIR = Path(__file__).parent.parent / "skills" / "output"
 NOTES_FILE = Path(__file__).parent.parent / "logs" / "telegram_notes.txt"
 
 async def refine_obsidian_note(project_file: Path, project_name: str):
-    """Reads an Obsidian note and uses the fast LLM tier to clean it up, 
+    """Reads an Obsidian note and uses the LLM tier to clean it up, 
     strictly preserving Markdown tables and formatting."""
     if not project_file.exists():
         return
 
     raw_content = project_file.read_text(encoding="utf-8")
+    vault_dir = project_file.parent
+    existing_notes = [p.stem for p in vault_dir.glob("*.md") if p.stem != project_name]
     
+    bracketed_notes = ", ".join(f"[[{name}]]" for name in existing_notes) if existing_notes else "None"
+
     prompt = (
-        "You are an expert personal knowledge management assistant. "
-        f"Here is the markdown content for the Obsidian note '{project_name}'. "
-        "New raw notes were recently added to this file, and it needs to be organized. "
-        "CRITICAL INSTRUCTIONS:\n"
-        "1. PRESERVE MARKDOWN TABLES: Do NOT delete, flatten, or convert markdown tables (like the Bill of Materials) into plain text. Keep all columns, rows, and pipe characters (`|`) completely intact.\n"
-        "2. Add any new components, hardware, or parts mentioned in the raw notes directly as new rows into the Bill of Materials table with estimated prices and placeholder links if needed.\n"
-        "3. Keep all existing headings, overviews, and wiring diagrams clean and well-structured.\n"
-        "Return ONLY the clean, fully updated markdown text, with no extra conversational filler.\n\n"
-        f"Document Content:\n{raw_content}"
+        "You are an Obsidian vault editor. Rewrite and organize the Markdown document below.\n\n"
+        "STRICT RULES:\n"
+        "1. TABLES: Keep all Markdown tables (`| col |`) intact. Add, update, or replace rows as requested by the new notes.\n"
+        "2. WIKI-LINKS (MANDATORY): You MUST use double-bracket Obsidian links whenever any of these existing vault notes are mentioned or referenced anywhere in the text:\n"
+        f"   Available links: {bracketed_notes}\n"
+        "   - WRONG: 'inspired by the Arm-y sensor architecture'\n"
+        "   - RIGHT: 'inspired by the [[Arm-y]] sensor architecture'\n"
+        "3. OUTPUT: Return ONLY the raw Markdown starting with `#`. No code fences, no commentary.\n\n"
+        f"Document to organize:\n{raw_content}"
     )
 
     try:
@@ -38,7 +43,6 @@ async def refine_obsidian_note(project_file: Path, project_name: str):
         )
         cleaned_markdown = strip_thinking(response.choices[0].message.content or "")
 
-        # Clean markdown code blocks if the model wrapped the output
         if "```markdown" in cleaned_markdown:
             cleaned_markdown = cleaned_markdown.split("```markdown")[1].split("```")[0].strip()
         elif "```" in cleaned_markdown:
@@ -51,7 +55,6 @@ async def refine_obsidian_note(project_file: Path, project_name: str):
         print(f"Failed to refine note {project_name}: {e}")
 
 async def handle_text_note(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    # Use context.args to reliably grab text passed after /note
     if not context.args:
         await update.message.reply_text("Send your note right after `/note`, e.g. `/note fix AVA boot animation`.")
         return
@@ -70,18 +73,19 @@ async def handle_text_note(update: Update, context: ContextTypes.DEFAULT_TYPE):
     existing_str = ", ".join(existing_notes) if existing_notes else "None yet"
 
     prompt = (
-        "You are an expert personal knowledge management assistant. "
-        "Review the following raw note from Telegram and assign each item to a project or category. "
-        f"Existing Obsidian notes in the vault: [{existing_str}]. "
-        "Reuse an existing note name if the item belongs to it; otherwise create a concise new project/category name. "
-        "Return strictly a JSON object where keys are note names and values are lists of clean bullet strings.\n\n"
-        f"Raw Note:\n{note_content}"
+    "You are an expert personal knowledge management assistant. "
+    "Review the following raw note from Telegram and assign each item to a project or category. "
+    f"Existing Obsidian notes in the vault: [{existing_str}]. "
+    "Reuse an existing note name if the item belongs to it; otherwise create a concise new project/category name. "
+    "Keep note descriptions short and punchy. "
+    "Return strictly a JSON object where keys are note names and values are lists of clean bullet strings.\n\n"
+    f"Raw Note:\n{note_content}"
     )
 
     try:
         # 3. Run synchronous LLM call off the async event loop
         response = await asyncio.to_thread(
-            chat, [{"role": "user", "content": prompt}], tier="fast"
+            chat, [{"role": "user", "content": prompt}], tier="fast", max_tokens=1024
         )
         reply_text = strip_thinking(response.choices[0].message.content or "")
 
@@ -90,7 +94,16 @@ async def handle_text_note(update: Update, context: ContextTypes.DEFAULT_TYPE):
         elif "```" in reply_text:
             reply_text = reply_text.split("```")[1].split("```")[0].strip()
 
-        categorized_data = json.loads(reply_text)
+        # Robust JSON extraction fallback using regex in case of minor model chat wrapper
+        try:
+            categorized_data = json.loads(reply_text)
+        except json.JSONDecodeError:
+            match = re.search(r"\{.*\}", reply_text, re.DOTALL)
+            if match:
+                categorized_data = json.loads(match.group(0))
+            else:
+                raise ValueError(f"No valid JSON object found in response: {reply_text}")
+
         updated_projects = []
 
         for project_name, note_list in categorized_data.items():
@@ -120,8 +133,6 @@ async def handle_text_note(update: Update, context: ContextTypes.DEFAULT_TYPE):
         else:
             await update.message.reply_text("Couldn't extract any notes to save.")
 
-    except json.JSONDecodeError:
-        await update.message.reply_text("Saved to backup log, but failed to parse LLM JSON output.")
     except Exception as e:
         await update.message.reply_text(f"Saved to backup log, but Obsidian sort failed: {e}")
 

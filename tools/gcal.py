@@ -50,7 +50,6 @@ def _clock_or_default(text, default):
 def get_calendar_events_for_date(target_date, account_type="personal") -> list:
     """Events for one local day (target_date may be a date, an ISO string or words like 'next tuesday').
     Raises if Google can't be reached: returning [] instead would make a failed lookup look like a free day."""
-    print(target_date)
     day = resolve_date_string(target_date)
     if day is None:
         raise ValueError(f"unreadable date: {target_date!r}")
