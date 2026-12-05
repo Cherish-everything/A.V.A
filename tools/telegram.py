@@ -1,6 +1,11 @@
 from telegram import Update
+import os
+import time
 import asyncio
 import requests
+import edge_tts
+import tempfile
+from datetime import datetime
 from telegram.ext import ApplicationBuilder, ContextTypes, MessageHandler, CommandHandler, filters 
 import json
 import re
@@ -12,6 +17,110 @@ from core.llm import chat
 
 OUTPUT_DIR = Path(__file__).parent.parent / "skills" / "output"
 NOTES_FILE = Path(__file__).parent.parent / "logs" / "telegram_notes.txt"
+REMINDERS_FILE = Path(__file__).parent.parent / "logs" / "reminder.json"
+
+def load_reminders() -> list[dict]:
+    if not REMINDERS_FILE:
+        return []
+    try:
+        return json.loads(REMINDERS_FILE.read_text(encoding="utf-8"))
+    except json.JSONDecodeError:
+        return []
+
+def save_reminders(reminders: list[dict]):
+    REMINDERS_FILE.parent.mkdir(parents=True, exist_ok=True)
+    REMINDERS_FILE.write_text(json.dumps(reminders, indent=2), encoding="utf-8")
+
+async def set_reminder(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """/remind"""
+    raw_msg = (update.message.text or "").strip()
+    cleaned_input = re.sub(r"^/remind(?:@\w+)?[\s,:-]*", "", raw_msg, flags=re.IGNORECASE).strip()
+
+    if not cleaned_input:
+        await update.message.reply_text("Tell me when and what to remind you, e.g. `/remind tmrw buy chicken`", parse_mode="Markdown")
+
+    now_dt = datetime.now().astimezone()
+    prompt = (
+        f"Current local date and time: {now_dt.strftime('%Y-%m-%d %H:%M:%S %Z (%A)')}.\n"
+        "Extract the reminder time and task from the user's message.\n"
+        "- If a date is given without a specific clock time (like 'tmrw' or 'next monday'), default to 09:00:00.\n"
+        "- Return ONLY a valid JSON object with two keys:\n"
+        '  "due_iso": "YYYY-MM-DD HH:MM:SS" (in the same local timezone as above),\n'
+        '  "task": "clean reminder text"\n\n'
+        f"User message: {cleaned_input}"
+    )
+
+    try:
+        response = await asyncio.to_thread(
+            chat, [{"role": "user", "content": prompt}], tier="fast"
+        )
+
+        reply_text = strip_thinking(response.choices[0].message.content or "")
+        match = re.match(r"\{.*\}", reply_text, re.DOTALL)
+        if not match:
+            raise ValueError("Could not parse reminder time")
+
+        parsed = json.loads(match.group(0))
+        due_dt = datetime.strptime(parsed["due_iso"], "%Y-%m-%d %H:%M:%S").replace(tzinfo=now_dt.tzinfo)
+        task_text = parsed["task"].strip()
+
+        reminders = load_reminders()
+        reminders.append({
+            "chat_id": update.effective_chat.id,
+            "due_at": due_dt.timestamp(),
+            "due_readable": due_dt.strftime("%a, %b %d at %I:%M %p"),
+            "text": task_text
+        })
+
+        save_reminders(reminders)
+        await update.message.reply_text(f"Got it—I'll remind you to **{task_text}** on {due_dt.strftime('%a, %b %d at %I:%M %p')}.",
+            parse_mode="Markdown")
+    except Exception as e:
+        await update.message.reply_text(f"Couldn't set reminder: {e}")
+
+VOICE = "en-US-AvaMultilingualNeural"
+
+async def send_ava_voice_note(context, chat_id, text):
+    """Generates an MP3 using edge-tts and sends it as a Telegram voice note."""
+    # Create a temporary file for the mp3
+    with tempfile.NamedTemporaryFile(suffix=".mp3", delete=False) as tf:
+        temp_path = tf.name
+
+    try:
+        # Synthesize audio using edge-tts
+        communicate = edge_tts.Communicate(text, VOICE)
+        await communicate.save(temp_path)
+
+        # Send the file as a voice note via python-telegram-bot
+        with open(temp_path, "rb") as audio_file:
+            await context.bot.send_voice(
+                chat_id=chat_id,
+                voice=audio_file,
+                caption="Reminder from A.V.A"
+            )
+    finally:
+        # Clean up the temp file
+        if os.path.exists(temp_path):
+            try:
+                os.remove(temp_path)
+            except OSError:
+                pass
+
+async def check_reminders_job(context: ContextTypes.DEFAULT_TYPE):
+    now = time.time()
+    reminders = load_reminders()
+    remaining = []
+
+    for r in reminders:
+        if now >= r["due_at"]:
+            spoken_text = f"Hey Cherish, quick reminder to: {r['text']}"
+            
+            await send_ava_voice_note(context, r["chat_id"], spoken_text)
+        else:
+            remaining.append(r)
+
+    if len(remaining) != len(reminders):
+        save_reminders(remaining)
 
 async def refine_obsidian_note(project_file: Path, project_name: str):
     """Reads an Obsidian note and uses the LLM tier to clean it up, 
@@ -186,6 +295,8 @@ def start_telegram():
     app.add_handler(CommandHandler("briefing", send_briefing))
     app.add_handler(CommandHandler("note", handle_text_note))
     app.add_handler(MessageHandler(filters.VOICE, handle_voice_note))
+    app.add_handler(MessageHandler(filters.Regex(r"^/remind\b"), set_reminder))
+    app.job_queue.run_repeating(check_reminders_job, interval=30, first=5)
 
     print("Telegram running...")
     app.run_polling()

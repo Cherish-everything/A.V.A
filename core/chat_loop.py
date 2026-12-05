@@ -13,6 +13,8 @@ from core.config import TELEGRAM_BOT_TOKEN, TELEGRAM_CHAT_ID
 
 is_afk = False
 
+def afk_clock():
+    
 
 def clean_reply(text: str) -> str:
     text = strip_thinking(text)                                      # no <think> / </think> leftovers
