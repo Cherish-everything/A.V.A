@@ -8,7 +8,7 @@ from PyQt6.QtGui import QGuiApplication
 from PyQt6.QtQml import QQmlApplicationEngine
 from PyQt6.QtCore import QObject, pyqtSlot, pyqtSignal
 from PyQt6.QtQuickControls2 import QQuickStyle
-from core.chat_loop import proactive_turn
+from core.chat_loop import proactive_turn, _afk_monitor_loop
 from core import reply, Speaker, chat_log_write, memory_context, load_history, warm_up, remember_from_conversation
 from core import clean_chat_log, chat, today, LOG_DIR
 from tools import load_all_tools, generate_image, get_agenda_for_date, push_briefing_to_telegram, start_telegram
@@ -170,15 +170,15 @@ class BackendProcessor(QObject):
 
 if __name__ == "__main__":
     QQuickStyle.setStyle("Fusion")
-    load_all_tools()          
+    app = QGuiApplication(sys.argv)
+    load_all_tools()       
+    speaker = Speaker()   
+    backend = BackendProcessor(speaker)
     threading.Thread(target=warm_up, daemon=True).start()   
     threading.Thread(target=clean_chat_log, daemon=True).start() 
-    threading.Thread(target=start_telegram, daemon=True).start()
-    threading.Thread(target=_morning_brief, daemon=True).start()               
-    
-    app = QGuiApplication(sys.argv)
-    speaker = Speaker()
-    backend = BackendProcessor(speaker)
+    threading.Thread(target=start_telegram, args=(backend,), daemon=True).start()
+    threading.Thread(target=_morning_brief, daemon=True).start()     
+    threading.Thread(target=_afk_monitor_loop, daemon=True).start()         
 
     daemon = AvaDaemon()
     daemon.proactiveAlertReady.connect(backend.trigger_proactive_alert)

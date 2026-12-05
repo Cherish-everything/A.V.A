@@ -12,15 +12,17 @@ import re
 from pathlib import Path
 from core.config import TELEGRAM_BOT_TOKEN, TELEGRAM_CHAT_ID, AVA_VAULT
 from core.timeutil import today
-from core.chat_loop import reply, strip_thinking
+from core.chat_loop import reply, strip_thinking, proactive_turn
 from core.llm import chat
 
 OUTPUT_DIR = Path(__file__).parent.parent / "skills" / "output"
 NOTES_FILE = Path(__file__).parent.parent / "logs" / "telegram_notes.txt"
 REMINDERS_FILE = Path(__file__).parent.parent / "logs" / "reminder.json"
 
+_active_backend = None
+
 def load_reminders() -> list[dict]:
-    if not REMINDERS_FILE:
+    if not REMINDERS_FILE.exists():
         return []
     try:
         return json.loads(REMINDERS_FILE.read_text(encoding="utf-8"))
@@ -38,7 +40,8 @@ async def set_reminder(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     if not cleaned_input:
         await update.message.reply_text("Tell me when and what to remind you, e.g. `/remind tmrw buy chicken`", parse_mode="Markdown")
-
+        return
+    
     now_dt = datetime.now().astimezone()
     prompt = (
         f"Current local date and time: {now_dt.strftime('%Y-%m-%d %H:%M:%S %Z (%A)')}.\n"
@@ -113,9 +116,22 @@ async def check_reminders_job(context: ContextTypes.DEFAULT_TYPE):
 
     for r in reminders:
         if now >= r["due_at"]:
-            spoken_text = f"Hey Cherish, quick reminder to: {r['text']}"
+            event_desc = f"Reminder due for the user: {r['text']}"
             
-            await send_ava_voice_note(context, r["chat_id"], spoken_text)
+            # Run A.V.A through her proactive chat loop
+            response_text = await asyncio.to_thread(
+                proactive_turn,
+                event_description=event_desc,
+                history=[],
+                memory_text=""
+            )
+            
+            if response_text:
+                # Option A: Send as a voice note using your edge-tts function
+                await send_ava_voice_note(context, r["chat_id"], response_text)
+                
+                # Option B: Send as a standard Telegram text message (uncomment if preferred)
+                # await context.bot.send_message(chat_id=r["chat_id"], text=response_text, parse_mode="Markdown")
         else:
             remaining.append(r)
 
@@ -256,6 +272,31 @@ async def handle_voice_note(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await file.download_to_drive(str(file_path))
     await update.message.reply_text(f"Voice note received and saved: {voice.duration}s")
 
+async def handle_telegram_chat(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    user_message = update.message.text
+    if not user_message or user_message.startswith("/"):
+        return
+
+    chat_id = update.effective_chat.id
+    await context.bot.send_chat_action(chat_id=chat_id, action="typing")
+
+    if _active_backend:
+        try:
+            answer = await asyncio.to_thread(
+                reply,
+                user_prompt=user_message,
+                history=_active_backend.history,
+                memory_text="",
+                from_telegram=True
+            )
+            
+            _active_backend._remember(user_message, answer)
+            
+            if answer:
+                await update.message.reply_text(answer, parse_mode="Markdown")
+        except Exception as e:
+            await update.message.reply_text(f"Error talking to A.V.A core: {e}")
+
 async def send_briefing(update: Update, context: ContextTypes.DEFAULT_TYPE):
     chat_id = update.message.chat_id
     today_str = str(today())
@@ -289,13 +330,20 @@ def push_briefing_to_telegram(image_path: str):
     else:
         print(f"Failed to send Telegram brief: {response.text}")
 
-def start_telegram():
+def start_telegram(backend_instance = None):
+    global _active_backend
+    _active_backend = backend_instance
+
     app = ApplicationBuilder().token(TELEGRAM_BOT_TOKEN).build()
 
     app.add_handler(CommandHandler("briefing", send_briefing))
     app.add_handler(CommandHandler("note", handle_text_note))
     app.add_handler(MessageHandler(filters.VOICE, handle_voice_note))
     app.add_handler(MessageHandler(filters.Regex(r"^/remind\b"), set_reminder))
+    
+    # Catch regular text messages from Telegram and send them to app.py's backend
+    app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_telegram_chat))
+
     app.job_queue.run_repeating(check_reminders_job, interval=30, first=5)
 
     print("Telegram running...")

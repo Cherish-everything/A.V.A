@@ -38,18 +38,25 @@ def launch_system_application(app_name: str) -> str:
         clean_app = app_name.lower().strip()
         current_os = platform.system()
 
+        # Map friendly names to actual system executable commands
+        app_aliases = {
+            "visual studio code": "code",
+            "vscode": "code",
+        }
+        target_app = app_aliases.get(clean_app, clean_app)
+
         if current_os == "Windows":
-            if shutil.which(clean_app):
-                subprocess.Popen(clean_app, shell=True)
-                return f"Launched application via PATH: '{clean_app}"
+            if shutil.which(target_app):
+                subprocess.Popen(target_app, shell=True)
+                return f"Launched application via PATH: '{target_app}'"
             app_paths_key = r"SOFTWARE\Microsoft\Windows\CurrentVersion\App Paths"
             try:
                 with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, app_paths_key) as hkey:
-                    index =0
+                    index = 0
                     while True:
                         try:
                             subkey_name = winreg.EnumKey(hkey, index)
-                            if clean_app in subkey_name.lower():
+                            if target_app in subkey_name.lower():
                                 with winreg.OpenKey(hkey, subkey_name) as subkey:
                                     exe_path = winreg.QueryValue(subkey, "")
                                     subprocess.Popen(f'start "" "{exe_path}"', shell=True)
@@ -59,7 +66,7 @@ def launch_system_application(app_name: str) -> str:
                         index += 1
             except Exception:
                 pass
-            target_command = clean_app if ":" in clean_app else f"{clean_app}:"
+            target_command = target_app if ":" in target_app else f"{target_app}:"
             subprocess.Popen(f'start "" "{target_command}"', shell=True)
             return f"Attempted dynamic launch for: '{app_name}'."
 
