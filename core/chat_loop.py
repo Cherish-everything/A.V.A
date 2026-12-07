@@ -14,7 +14,7 @@ from core.config import TELEGRAM_BOT_TOKEN, TELEGRAM_CHAT_ID
 
 is_afk = False
 is_executing = False
-IDLE_THRESHOLD_SECONDS = 1
+IDLE_THRESHOLD_SECONDS = 300
 
 def get_idle_duration() -> float:
     """Returns the number of seconds the user has been idle on Windows."""
@@ -152,7 +152,7 @@ def reply(user_prompt, history, memory_text="", cancelled=lambda: False, from_te
 
     nudges = 0
 
-    for _ in range(10):
+    for _ in range(15):
         if cancelled():
             return None
             

@@ -2,6 +2,7 @@ import sys
 import os
 import time
 import threading
+import json
 from datetime import datetime, timedelta
 from pathlib import Path
 from PyQt6.QtGui import QGuiApplication
@@ -13,7 +14,8 @@ from core import reply, Speaker, chat_log_write, memory_context, load_history, w
 from core import clean_chat_log, chat, today, LOG_DIR
 from tools import load_all_tools, generate_image, get_agenda_for_date, push_briefing_to_telegram, start_telegram
 from tools.gcal import ACCOUNTS, get_calendar_events_for_date
-
+from tools.gmail import search_emails, is_email_important
+from core.llm import chat, strip_thinking
 os.environ["QT_LOGGING_RULES"] = "qt.multimedia.ffmpeg*=false"
 
 def _run_and_send_brief(pathfile: Path, today_str: str):
@@ -64,12 +66,99 @@ class AvaDaemon(QObject):
         while self._running:
             try:
                 now = datetime.now().astimezone()
+                self._check_important_emails()
                 self._check_calendar_events(now)
                 self._check_script_triggers()
             except Exception as e:
                 print(f"Error in background loop: {e}")
+            print("running loop")
             time.sleep(60)
 
+    def _check_important_emails(self):
+        """Polls email and re-notifies for important unread emails that haven't been read yet."""
+        for account in ACCOUNTS:
+            state_file = Path(__file__).parent / "logs" / "email_states.json"
+            state_file.parent.mkdir(parents=True, exist_ok=True)
+            
+            # Load tracked email states
+            email_states = {}
+            if state_file.exists():
+                try:
+                    content = state_file.read_text(encoding="utf-8").strip()
+                    if content:
+                        email_states = json.loads(content)
+                except Exception as e:
+                    print(f"[Daemon Error] Failed to read email states: {e}")
+                    email_states = {}
+
+            try:
+                res = search_emails(
+                    query="in:inbox is:unread newer_than:7d -category:promotions -category:social",
+                    max_results=10,
+                    account_type=account
+                )
+                
+                current_time = time.time()
+                RECHECK_INTERVAL = 14400 # 4hrs in seconds
+                
+                fetched_messages = res.get("messages", [])
+                current_unread_ids = {msg.get("id") for msg in fetched_messages if msg.get("id")}
+
+                # Clean up states for emails no longer in current unread inbox
+                email_states = {
+                    msg_id: data for msg_id, data in email_states.items() 
+                    if msg_id in current_unread_ids
+                }
+
+                # Process current messages
+                for msg in fetched_messages:
+                    msg_id = msg.get("id")
+                    if not msg_id:
+                        continue
+                    
+                    sender = msg.get("from", "Unknown")
+                    subject = msg.get("subject", "(No subject)")
+                    snippet = msg.get("snippet", "")
+
+                    state = email_states.get(msg_id)
+
+                    # Re-evaluate if brand new OR previously marked unimportant (allows prompt updates to take effect)
+                    if state is None or not state.get("is_important", False):
+                        was_previously_unimportant = state is not None and not state.get("is_important", False)
+                        
+                        is_imp = is_email_important(sender, subject, snippet)
+                        
+                        email_states[msg_id] = {
+                            "last_alert": current_time if is_imp else 0,
+                            "is_important": is_imp,
+                            "sender": sender,
+                            "subject": subject,
+                            "snippet": snippet
+                        }
+                        
+                        # Trigger alert if it's now marked important (and wasn't before)
+                        if is_imp and (not was_previously_unimportant or state.get("last_alert", 0) == 0):
+                            self.proactiveAlertReady.emit(
+                                f"Important unread email on {account} from '{sender}' "
+                                f"with subject '{subject}'. Preview: {snippet}. "
+                                f"Notify the user concisely and offer to read or draft a reply."
+                            )
+                    else:
+                        # Already tracked as important; check if due for a follow-up reminder
+                        if state.get("is_important"):
+                            if current_time - state.get("last_alert", 0) >= RECHECK_INTERVAL:
+                                state["last_alert"] = current_time
+                                self.proactiveAlertReady.emit(
+                                    f"[Follow-up] You still haven't read this important email on {account} from '{state['sender']}' "
+                                    f"with subject '{state['subject']}'. Preview: {state['snippet']}."
+                                )
+
+                # Save updated states back to disk safely
+                state_file.write_text(json.dumps(email_states, indent=2), encoding="utf-8")
+
+            except Exception as e:
+                print(f"[Daemon Error] Email follow-up check failed: {e}")
+                            
     def _check_calendar_events(self, current_time):
         """Checks for upcoming events and sends notifications if any are found."""
         today_date = current_time.date()

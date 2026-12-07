@@ -4,6 +4,7 @@ from email.message import EmailMessage
 from googleapiclient.discovery import build
 from registry.permission import get_google_services
 from registry.registry import tool
+from core.llm import chat, strip_thinking
 
 ACCOUNTS = ("personal", "business")
 MAX_RESULTS = 8
@@ -72,6 +73,31 @@ def _build_mime(to_addr, subject, body):
     raw = base64.urlsafe_b64encode(msg.as_bytes()).decode("ascii")
     return {"raw": raw}
 
+def is_email_important(sender: str, subject: str, snippet: str) -> bool:
+    """Uses A.V.A's fast tier to classify whether an email is important, a scholarship/award, or from a client."""
+    prompt = (
+        "Analyze this email metadata and snippet. Determine if it is an important communication, "
+        "such as a scholarship award, grant acceptance, official school/business notification, client inquiry, "
+        "urgent request, project update, or financial notice. "
+        "Ignore *only* pure marketing newsletters, promotional discounts, and social media notifications.\n\n"
+        f"From: {sender}\n"
+        f"Subject: {subject}\n"
+        f"Snippet: {snippet}\n\n"
+        "Return ONLY the exact word 'YES' if it is important/award/client-related, or 'NO' if it is noise."
+    )
+
+    try:
+        # Increased max_tokens so the model isn't cut off, and added debug printing
+        response = chat([{"role": "user", "content": prompt}], tier="fast", max_tokens=50)
+        raw_content = response.choices[0].message.content or ""
+        answer = strip_thinking(raw_content).strip().upper()
+        
+        return "YES" in answer
+    except Exception as e:
+        print(f"LLM email filter error: {e}")
+        return False
+
+
 # tools =====================================================================================================
 @tool(scope="gmail.read", risk="read")
 def search_emails(query: str = "in:inbox", max_results: int = MAX_RESULTS, account_type: str = "personal") -> dict:
@@ -105,7 +131,7 @@ def search_emails(query: str = "in:inbox", max_results: int = MAX_RESULTS, accou
                 "unread": "UNREAD" in (meta.get("labelIds") or []),
             })
 
-            return {"count": len(results), "messages": results, "warning": DATA_WARNING}
+        return {"count": len(results), "messages": results, "warning": DATA_WARNING}
     except ValueError as e:
         return {"error": str(e)}
     except Exception as e:
