@@ -3,6 +3,7 @@ import os
 import time
 import threading
 import json
+import queue
 from datetime import datetime, timedelta
 from pathlib import Path
 from PyQt6.QtGui import QGuiApplication
@@ -16,6 +17,7 @@ from tools import load_all_tools, generate_image, get_agenda_for_date, push_brie
 from tools.gcal import ACCOUNTS, get_calendar_events_for_date
 from tools.gmail import search_emails, is_email_important
 from core.llm import chat, strip_thinking
+from core.speech import stream_transcripts
 os.environ["QT_LOGGING_RULES"] = "qt.multimedia.ffmpeg*=false"
 
 def _run_and_send_brief(pathfile: Path, today_str: str):
@@ -48,6 +50,57 @@ def _morning_brief() -> str:
         ).start()
         return f"Deploying briefing for {today_str}..."
 
+def _voice_listener_loop(backend: BackendProcessor):
+    awake = False
+    last_active = 0.0
+    IDLE_TIMEOUT = 20.0  # Seconds of silence before going back to sleep
+    short_commands = {"stop", "cancel", "quiet", "mute", "yes", "no"}
+    sleep_commands = {"sleep", "goodbye", "bye", "nevermind", "never mind"}
+
+    while True:
+        try:
+            for text in stream_transcripts():
+                cleaned = text.strip()
+                if not cleaned:
+                    continue
+
+                now = time.monotonic()
+                words = [w.strip(".,!?\"'") for w in cleaned.lower().split()]
+                if not words:
+                    continue
+
+                # Check if A.V.A is currently speaking or running a turn
+                is_working = backend.speaker._busy or backend._lock.locked()
+
+                # Go back to sleep if idle too long while she isn't working
+                if awake and not is_working and (now - last_active) > IDLE_TIMEOUT:
+                    awake = False
+                    print("[Voice] Went back to sleep (idle timeout).")
+
+                has_wake_word = "ava" in words or "eva" in words
+                is_short_cmd = len(words) == 1 and words[0] in short_commands
+
+                # Explicit sleep command
+                if awake and cleaned.lower().strip(".,!?") in sleep_commands:
+                    awake = False
+                    print("[Voice] Going to sleep.")
+                    continue
+
+                # Wake her up if she's asleep
+                if not awake:
+                    if not has_wake_word and not is_short_cmd:
+                        continue
+                    awake = True
+                    print("[Voice] Awake!")
+
+                # Keep the session alive and forward the prompt
+                last_active = now
+                backend._voicePrompt.emit(cleaned)
+
+        except Exception as e:
+            print(f"[Voice Error] {e}")
+            time.sleep(2)
+
 class AvaDaemon(QObject):
     proactiveAlertReady = pyqtSignal(str)
 
@@ -75,21 +128,22 @@ class AvaDaemon(QObject):
             time.sleep(60)
 
     def _check_important_emails(self):
-        """Polls email and ensures important emails are only alerted once using an append-only log."""
+        """Polls email and updates email_states.json for important unread emails."""
         for account in ACCOUNTS:
+            print("checking email")
             try:
-                log_dir = Path(__file__).parent / "logs"
-                log_dir.mkdir(parents=True, exist_ok=True)
+                state_file = Path(__file__).parent / "logs" / "email_states.json"
+                state_file.parent.mkdir(parents=True, exist_ok=True)
                 
-                notified_file = log_dir / "notified_important.txt"
-                if not notified_file.exists():
-                    notified_file.write_text("", encoding="utf-8")
-                
-                # Load already-notified IDs into a set
-                notified_ids = {
-                    line.strip() for line in notified_file.read_text(encoding="utf-8").splitlines() 
-                    if line.strip()
-                }
+                # Load tracked email states
+                email_states = {}
+                if state_file.exists():
+                    try:
+                        content = state_file.read_text(encoding="utf-8").strip()
+                        if content:
+                            email_states = json.loads(content)
+                    except Exception as e:
+                        print(f"[Daemon Error] Failed to read email states: {e}")
 
                 res = search_emails(
                     query="in:inbox is:unread newer_than:7d -category:promotions -category:social",
@@ -97,30 +151,57 @@ class AvaDaemon(QObject):
                     account_type=account
                 )
                 
+                current_time = time.time()
+                RECHECK_INTERVAL = 14400  # 4 hours in seconds
+                
                 fetched_messages = res.get("messages", [])
+                state_changed = False
 
                 for msg in fetched_messages:
                     msg_id = msg.get("id")
-                    if not msg_id or msg_id in notified_ids:
+                    if not msg_id:
                         continue
                     
                     sender = msg.get("from", "Unknown")
                     subject = msg.get("subject", "(No subject)")
                     snippet = msg.get("snippet", "")
 
-                    # Check importance via fast LLM tier
-                    if is_email_important(sender, subject, snippet):
-                        # Immediately record ID to prevent duplicate alerts on next loop
-                        with open(notified_file, "a", encoding="utf-8") as f:
-                            f.write(f"{msg_id}\n")
-                        
-                        notified_ids.add(msg_id)
-                        
-                        self.proactiveAlertReady.emit(
-                            f"Important unread email on {account} from '{sender}' "
-                            f"with subject '{subject}'. Preview: {snippet}. "
-                            f"Notify the user concisely and offer to read or draft a reply."
-                        )
+                    state = email_states.get(msg_id)
+
+                    if state is None:
+                        # Evaluate importance via fast LLM tier
+                        is_imp = is_email_important(sender, subject, snippet)
+                        email_states[msg_id] = {
+                            "last_alert": current_time if is_imp else 0,
+                            "is_important": is_imp,
+                            "sender": sender,
+                            "subject": subject,
+                            "snippet": snippet
+                        }
+                        state_changed = True
+
+                        if is_imp:
+                            self.proactiveAlertReady.emit(
+                                f"Important unread email on {account} from '{sender}' "
+                                f"with subject '{subject}'. Preview: {snippet}. "
+                                f"Notify the user concisely and offer to read or draft a reply."
+                            )
+                    else:
+                        # Already tracked; check if due for a follow-up nag
+                        if state.get("is_important"):
+                            last_alert = state.get("last_alert", 0)
+                            if current_time - last_alert >= RECHECK_INTERVAL:
+                                state["last_alert"] = current_time
+                                state_changed = True
+                                self.proactiveAlertReady.emit(
+                                    f"[Follow-up] You still haven't read this important email on {account} from '{state['sender']}' "
+                                    f"with subject '{state['subject']}'. Preview: {state['snippet']}."
+                                )
+
+                # Save updated states back to disk safely
+                state_file.write_text(json.dumps(email_states, indent=2), encoding="utf-8")
+                if state_changed:
+                    print(f"[Daemon] Updated email_states.json successfully.")
 
             except Exception as e:
                 print(f"[Daemon Error] Email check failed: {e}")
@@ -165,6 +246,7 @@ class BackendProcessor(QObject):
     replyReady = pyqtSignal(str)
     levelChanged = pyqtSignal(float)
     _proactiveTrigger = pyqtSignal(str)
+    _voicePrompt = pyqtSignal(str)
 
     def __init__(self, speaker):
         super().__init__()
@@ -175,6 +257,7 @@ class BackendProcessor(QObject):
         speaker.textReady.connect(self.replyReady.emit)
         speaker.levelChanged.connect(self.levelChanged.emit)
         self._proactiveTrigger.connect(self._handle_proactive_event)
+        self._voicePrompt.connect(self.process_data)
         threading.Thread(target=lambda: chat([{"role": "user", "content": "hi"}], tier="fast", max_tokens=5), daemon=True).start()
 
     def trigger_proactive_alert(self, event_description: str):
@@ -234,6 +317,7 @@ if __name__ == "__main__":
     threading.Thread(target=start_telegram, args=(backend,), daemon=True).start()
     threading.Thread(target=_morning_brief, daemon=True).start()     
     threading.Thread(target=_afk_monitor_loop, daemon=True).start()         
+    threading.Thread(target=_voice_listener_loop, args=(backend,), daemon=True).start()
 
     daemon = AvaDaemon()
     daemon.proactiveAlertReady.connect(backend.trigger_proactive_alert)

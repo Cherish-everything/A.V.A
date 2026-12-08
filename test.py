@@ -1,108 +1,78 @@
+import asyncio
+import itertools
+import queue
+from faster_whisper import WhisperModel
 import sys
-import os
 import time
+import sounddevice as sd
+import numpy as np
+import os
+import queue
+import re
+import tempfile
 import threading
-from pathlib import Path
-from PyQt6.QtGui import QGuiApplication
-from PyQt6.QtQml import QQmlApplicationEngine
-from PyQt6.QtCore import QObject, pyqtSlot, pyqtSignal
-from PyQt6.QtQuickControls2 import QQuickStyle
-from core import reply, Speaker, chat_log_write, memory_context, load_history, warm_up, remember_from_conversation
-from core import clean_chat_log, chat, today, LOG_DIR
-from tools import load_all_tools, generate_image, get_agenda_for_date, push_briefing_to_telegram, start_telegram
+from collections import deque
+from concurrent.futures import ThreadPoolExecutor
+import os
+os.environ["HF_HUB_DISABLE_SYMLINKS_WARNING"] = "1"
 
-os.environ["QT_LOGGING_RULES"] = "qt.multimedia.ffmpeg*=false"
+import edge_tts
+from PyQt6.QtCore import QObject, QUrl, pyqtSignal
+from PyQt6.QtMultimedia import QMediaPlayer, QAudioOutput
+MODEL_SIZE = "small.en" # Options: "tiny.en", "base.en", "small.en"
+SAMPLE_RATE = 16000     # Whisper expects 16kHz
+BLOCK_DURATION = 4.5
+model = WhisperModel(MODEL_SIZE,
+    device="cpu",
+    compute_type="int8",
+    cpu_threads=4,
+    num_workers=1,
+    )
 
-def _run_and_send_brief(pathfile: Path, today_str: str):
-    image_path = generate_image(get_agenda_for_date("today"))
-    push_briefing_to_telegram(image_path)
-    
-    with open(pathfile, 'w', encoding="utf-8") as f:
-        f.write(today_str)
+audio_queue = queue.Queue()
 
-def _morning_brief() -> str:
-    log = Path(LOG_DIR)
-    pathfile = log / "morning_chronicle.txt"
+def audio_callback(indata, frames, time_info, status):
+    """Callback function invoked by sounddevice for every audio block."""
+    if status:
+        print(status, flush=True)
+    audio_queue.put(indata.copy())
 
-    log.mkdir(parents=True, exist_ok=True)
-    pathfile.touch(exist_ok=True)
+def run_live_transcription():
+    with sd.InputStream(samplerate=SAMPLE_RATE, channels=1, callback=audio_callback, dtype="float32"):
+        buffer = []
+        samples_per_block = int(SAMPLE_RATE * BLOCK_DURATION)
 
-    with open(pathfile, 'r', encoding="utf-8") as f:
-        last_log = f.read()
+        while True:
+            chunk = audio_queue.get()
+            buffer.append(chunk)
 
-    today_str = str(today())
+            total_samples = sum(len(b) for b in buffer)
+            if total_samples >= samples_per_block:
+                audio_data = np.concatenate(buffer, axis=0).flatten()
+                buffer = []
 
-    if today_str in last_log:
-        print("already exist")
-        return "Morning briefing already deployed."
-    else:
-        threading.Thread(
-            target=_run_and_send_brief, 
-            args=(pathfile, today_str), 
-            daemon=True
-        ).start()
-        return f"Deploying briefing for {today_str}..."
-        
-class BackendProcessor(QObject):
-    """Bridge between the QML window and the A.V.A core."""
+                rms = float(np.sqrt(np.mean(np.square(audio_data))))
+                if rms < 0.01:  # Tune this based on earphone mic level
+                    continue
 
-    replyReady = pyqtSignal(str)
-    levelChanged = pyqtSignal(float)
+                active = np.flatnonzero(np.abs(audio_data) > 0.015)
+                if active.size == 0:
+                    continue
+                trimmed_audio = audio_data[: active[-1] + 1]
 
-    def __init__(self, speaker):
-        super().__init__()
-        self.speaker = speaker
-        self.history = load_history(turns=10)
-        self._turn = 0 #inc on every new message
-        self._lock = threading.Lock() #locked each time
-        speaker.textReady.connect(self.replyReady)
-        speaker.levelChanged.connect(self.levelChanged)
-        threading.Thread(target=lambda: chat([{"role": "user", "content": "hi"}], tier="fast", max_tokens=5), daemon=True).start()
-
-    @pyqtSlot(str)                           
-    def process_data(self, user_prompt):
-        self._turn += 1
-        turn = self._turn
-        self.speaker.stop(flush_text=False)
-        speech_gen = self.speaker.generation
-        print(f"Received prompt: {user_prompt}")
-        threading.Thread(target=self._work, args=(user_prompt, turn, speech_gen), daemon=True).start()
-
-    def _remember(self, user_prompt, answer):
-        messages = [{"role": "user", "content": user_prompt}]
-        if answer is not None:
-            messages.append({"role": "assistant", "content": answer})
-        chat_log_write({"time": time.strftime("%Y-%m-%d %H:%M:%S"), "messages": messages})
-        self.history = (self.history + messages)[-20:]
-
-    def _work(self, user_prompt, turn, speech_gen):
-        is_stale = lambda: turn != self._turn
-        threading.Thread(target=remember_from_conversation,
-                        args=(user_prompt, list(self.history[-4:])), daemon=True).start()
-        with self._lock:
-            if is_stale():
-                self._remember(user_prompt, None)
-                return
-            try:
-                answer = reply(user_prompt, self.history,
-                            memory_text=memory_context(user_prompt), cancelled=is_stale)
-            except Exception as e:
-                answer = f"Error: {e}"
-            self._remember(user_prompt, answer)
-        if answer is not None and not is_stale():
-            self.speaker.speak(answer, show_text=answer, generation=speech_gen)
-
+                segments, _ = model.transcribe(
+                    trimmed_audio,
+                    beam_size=1,
+                    vad_filter=True,
+                    condition_on_previous_text=False,
+                )
+                text = " ".join([segment.text for segment in segments]).strip()
+                if text:
+                    print(f"> {text}")
 
 if __name__ == "__main__":
-    QQuickStyle.setStyle("Fusion")      
-    app = QGuiApplication(sys.argv)
-    speaker = Speaker()
-    backend = BackendProcessor(speaker)
-    engine = QQmlApplicationEngine()
-    engine.rootContext().setContextProperty("backend", backend)
-
-    engine.load(str(Path(__file__).parent / "test.qml"))
-    if not engine.rootObjects():
-        sys.exit(-1)
-
-    sys.exit(app.exec())                             # inside the if-block, after the check
+    try:
+        print("Running")
+        run_live_transcription()
+    except KeyboardInterrupt:
+        print("\nStopped listening.")
