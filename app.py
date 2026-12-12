@@ -4,6 +4,8 @@ import time
 import threading
 import json
 import queue
+import shutil
+from urllib.parse import unquote
 from datetime import datetime, timedelta
 from pathlib import Path
 from PyQt6.QtGui import QGuiApplication
@@ -19,6 +21,9 @@ from tools.gmail import search_emails, is_email_important
 from core.llm import chat, strip_thinking
 from core.speech import stream_transcripts
 os.environ["QT_LOGGING_RULES"] = "qt.multimedia.ffmpeg*=false"
+
+SANDBOX_DIR = Path(__file__).resolve().parent / "ava_sandbox"
+SANDBOX_DIR.mkdir(parents=True, exist_ok=True)
 
 def _run_and_send_brief(pathfile: Path, today_str: str):
     image_path = generate_image(get_agenda_for_date("today"))
@@ -49,57 +54,6 @@ def _morning_brief() -> str:
             daemon=True
         ).start()
         return f"Deploying briefing for {today_str}..."
-
-def _voice_listener_loop(backend: BackendProcessor):
-    awake = False
-    last_active = 0.0
-    IDLE_TIMEOUT = 20.0  # Seconds of silence before going back to sleep
-    short_commands = {"stop", "cancel", "quiet", "mute", "yes", "no"}
-    sleep_commands = {"sleep", "goodbye", "bye", "nevermind", "never mind"}
-
-    while True:
-        try:
-            for text in stream_transcripts():
-                cleaned = text.strip()
-                if not cleaned:
-                    continue
-
-                now = time.monotonic()
-                words = [w.strip(".,!?\"'") for w in cleaned.lower().split()]
-                if not words:
-                    continue
-
-                # Check if A.V.A is currently speaking or running a turn
-                is_working = backend.speaker._busy or backend._lock.locked()
-
-                # Go back to sleep if idle too long while she isn't working
-                if awake and not is_working and (now - last_active) > IDLE_TIMEOUT:
-                    awake = False
-                    print("[Voice] Went back to sleep (idle timeout).")
-
-                has_wake_word = "ava" in words or "eva" in words
-                is_short_cmd = len(words) == 1 and words[0] in short_commands
-
-                # Explicit sleep command
-                if awake and cleaned.lower().strip(".,!?") in sleep_commands:
-                    awake = False
-                    print("[Voice] Going to sleep.")
-                    continue
-
-                # Wake her up if she's asleep
-                if not awake:
-                    if not has_wake_word and not is_short_cmd:
-                        continue
-                    awake = True
-                    print("[Voice] Awake!")
-
-                # Keep the session alive and forward the prompt
-                last_active = now
-                backend._voicePrompt.emit(cleaned)
-
-        except Exception as e:
-            print(f"[Voice Error] {e}")
-            time.sleep(2)
 
 class AvaDaemon(QObject):
     proactiveAlertReady = pyqtSignal(str)
@@ -258,6 +212,7 @@ class BackendProcessor(QObject):
         speaker.levelChanged.connect(self.levelChanged.emit)
         self._proactiveTrigger.connect(self._handle_proactive_event)
         self._voicePrompt.connect(self.process_data)
+        self.last_uploaded_file: Path | None = None
         threading.Thread(target=lambda: chat([{"role": "user", "content": "hi"}], tier="fast", max_tokens=5), daemon=True).start()
 
     def trigger_proactive_alert(self, event_description: str):
@@ -281,30 +236,137 @@ class BackendProcessor(QObject):
         print(f"Received prompt: {user_prompt}")
         threading.Thread(target=self._work, args=(user_prompt, turn, speech_gen), daemon=True).start()
 
+    @pyqtSlot(str)
+    def handle_dropped_file(self, file_url_or_path: str):
+        raw = file_url_or_path.strip()
+        if raw.startswith("file:///"):
+            raw = unquote(raw.removeprefix("file:///"))
+        elif raw.startswith("file://"):
+            raw = unquote(raw.removeprefix("file://"))
+        else:
+            raw = unquote(raw)
+
+        src = Path(raw)
+        if not src.exists() or not src.is_file():
+            print(f"[Sandbox] Ignored invalid drop: {raw}")
+            return
+        dest = SANDBOX_DIR / src.name
+        if dest.exists():
+            dest = SANDBOX_DIR / f"{src.stem}_{int(time.time())}{src.suffix}"
+
+        shutil.copy2(src, dest)
+        self.last_uploaded_file = dest
+        print(f"[Sandbox] File staged in sandbox: {dest}")
+
     def _remember(self, user_prompt, answer):
         messages = [{"role": "user", "content": user_prompt}]
         if answer is not None:
             messages.append({"role": "assistant", "content": answer})
         chat_log_write({"time": time.strftime("%Y-%m-%d %H:%M:%S"), "messages": messages})
         self.history = (self.history + messages)[-20:]
-
+    
     def _work(self, user_prompt, turn, speech_gen):
+
+        clear_commands = {
+                    "drop the file",
+                    "drop file",
+                    "clear the file",
+                    "clear file",
+                    "forget the file",
+                    "remove the file",
+                    "clear sandbox",
+                }
+
+        
         is_stale = lambda: turn != self._turn
         threading.Thread(target=remember_from_conversation,
                         args=(user_prompt, list(self.history[-4:])), daemon=True).start()
+        answer = None
         with self._lock:
             if is_stale():
                 self._remember(user_prompt, None)
                 return
+
+            normalized = user_prompt.lower().strip(" .!?\"'")
+            if normalized in clear_commands or any(
+                normalized.endswith(f" {cmd}") or normalized.startswith(f"{cmd} ")
+                for cmd in clear_commands
+            ):
+                self.last_uploaded_file = None
+                answer = "Dropped the active sandbox file."
+                self._remember(user_prompt, answer)
+                if not is_stale():
+                    self.speaker.speak(answer, show_text=answer, generation=speech_gen)
+                return
+
             try:
-                answer = reply(user_prompt, self.history,
-                            memory_text=memory_context(user_prompt), cancelled=is_stale)
+                current_file = self.last_uploaded_file
+                prompt = user_prompt
+                if current_file and current_file.exists():
+                    prompt = (
+                        f"[Sandbox file available: {current_file}]\n"
+                        f"User request: {user_prompt}"
+                    )
+                answer = reply(
+                    prompt,
+                    self.history,
+                    memory_text=memory_context(user_prompt),
+                    cancelled=is_stale,
+                )
             except Exception as e:
                 answer = f"Error: {e}"
             self._remember(user_prompt, answer)
-        if answer is not None and not is_stale():
-            self.speaker.speak(answer, show_text=answer, generation=speech_gen)
 
+def _voice_listener_loop(backend: BackendProcessor):
+    awake = False
+    last_active = 0.0
+    IDLE_TIMEOUT = 20.0  # Seconds of silence before going back to sleep
+    short_commands = {"stop", "cancel", "quiet", "mute", "yes", "no"}
+    sleep_commands = {"sleep", "goodbye", "bye", "nevermind", "never mind"}
+
+    while True:
+        try:
+            for text in stream_transcripts():
+                cleaned = text.strip()
+                if not cleaned:
+                    continue
+
+                now = time.monotonic()
+                words = [w.strip(".,!?\"'") for w in cleaned.lower().split()]
+                if not words:
+                    continue
+
+                # Check if A.V.A is currently speaking or running a turn
+                is_working = backend.speaker._busy or backend._lock.locked()
+
+                # Go back to sleep if idle too long while she isn't working
+                if awake and not is_working and (now - last_active) > IDLE_TIMEOUT:
+                    awake = False
+                    print("[Voice] Went back to sleep (idle timeout).")
+
+                has_wake_word = "ava" in words or "eva" in words
+                is_short_cmd = len(words) == 1 and words[0] in short_commands
+
+                # Explicit sleep command
+                if awake and cleaned.lower().strip(".,!?") in sleep_commands:
+                    awake = False
+                    print("[Voice] Going to sleep.")
+                    continue
+
+                # Wake her up if she's asleep
+                if not awake:
+                    if not has_wake_word and not is_short_cmd:
+                        continue
+                    awake = True
+                    print("[Voice] Awake!")
+
+                # Keep the session alive and forward the prompt
+                last_active = now
+                backend._voicePrompt.emit(cleaned)
+
+        except Exception as e:
+            print(f"[Voice Error] {e}")
+            time.sleep(2)
 
 if __name__ == "__main__":
     QQuickStyle.setStyle("Fusion")

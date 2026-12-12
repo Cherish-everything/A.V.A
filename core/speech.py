@@ -2,6 +2,7 @@
 import asyncio
 import itertools
 import queue
+from collections import deque
 from faster_whisper import WhisperModel
 import sounddevice as sd
 import numpy as np
@@ -42,37 +43,79 @@ def audio_callback(indata, frames, time_info, status):
     audio_queue.put(indata.copy())
 
 def stream_transcripts():
+    RMS_THRESHOLD = 0.015       # Raise if background noise triggers recording; lower if quiet speech misses
+    SILENCE_DURATION = 1.2      # Seconds of silence after speech before transcribing (handles "uhhh" / stutters)
+    MIN_SPEECH_DURATION = 0.4   # Ignore brief coughs/clicks shorter than 0.4s
+    MAX_SPEECH_DURATION = 15.0  # Safety cap so a stuck mic doesn't buffer forever
+    PRE_ROLL_DURATION = 0.3     # Keep 0.3s before speech starts so the first word isn't clipped
+    
     with sd.InputStream(samplerate=SAMPLE_RATE, channels=1, callback=audio_callback, dtype="float32"):
-        buffer = []
-        samples_per_block = int(SAMPLE_RATE * BLOCK_DURATION)
+        pre_roll = deque()
+        pre_roll_samples = 0 
+        max_pre_roll = int(SAMPLE_RATE * PRE_ROLL_DURATION)
 
+        recording = []
+        recorded_samples = 0
+        silent_samples = 0
+        is_speaking = False
+
+        silence_limit = int(SAMPLE_RATE * SILENCE_DURATION)
+        min_speech_limit = int(SAMPLE_RATE * MIN_SPEECH_DURATION)
+        max_speech_limit = int(SAMPLE_RATE * MAX_SPEECH_DURATION)
+        
         while True:
             chunk = audio_queue.get()
-            buffer.append(chunk)
+            chunk_flat = chunk.flatten()
+            rms = float(np.sqrt(np.mean(np.square(chunk_flat))))
 
-            total_samples = sum(len(b) for b in buffer)
-            if total_samples >= samples_per_block:
-                audio_data = np.concatenate(buffer, axis=0).flatten()
-                buffer = []
+            if not is_speaking:
+                pre_roll.append(chunk_flat)
+                pre_roll_samples += len(chunk_flat)
 
-                rms = float(np.sqrt(np.mean(np.square(audio_data))))
-                if rms < 0.01:
-                    continue
+                while pre_roll_samples > max_pre_roll and pre_roll:
+                    removed = pre_roll.popleft()
+                    pre_roll_samples -= len(removed)
 
-                active = np.flatnonzero(np.abs(audio_data) > 0.015)
-                if active.size == 0:
-                    continue
-                trimmed_audio = audio_data[: active[-1] + 1]
+                if rms >= RMS_THRESHOLD:
+                    is_speaking = True
+                    recording = list(pre_roll)
+                    recorded_samples = pre_roll_samples
+                    silent_samples = 0
+                    pre_roll.clear()
+                    pre_roll_samples = 0
 
-                segments, _ = model.transcribe(
-                    trimmed_audio,
-                    beam_size=1,
-                    vad_filter=False,
-                    condition_on_previous_text=False,
-                )
-                text = " ".join([segment.text for segment in segments]).strip()
-                if text:
-                    yield text
+            else:
+                recording.append(chunk_flat)
+                recorded_samples += len(chunk_flat)
+                if rms < RMS_THRESHOLD:
+                    silent_samples += len(chunk_flat)
+                else:
+                    silent_samples = 0
+
+                if silent_samples >= silence_limit or recorded_samples >= max_speech_limit:
+                    audio_data = np.concatenate(recording)
+                    recording = []
+                    is_speaking = False
+                    silent_samples = 0
+
+                    if recorded_samples < min_speech_limit:
+                        recorded_samples = 0
+                        continue
+                    recorded_samples = 0
+
+                    active = np.flatnonzero(np.abs(audio_data) > RMS_THRESHOLD)
+                    if active.size == 0:
+                        continue
+                    trimmed_audio = audio_data[: active[-1] + 1]
+                    segments, _ = model.transcribe(
+                        trimmed_audio,
+                        beam_size=1,
+                        vad_filter=True,
+                        condition_on_previous_text=False,
+                    )
+                    text = " ".join([segment.text for segment in segments]).strip()
+                    if text:
+                        yield text
 
 #AVA'S VOICE ===========================================================================================
 VOICE = "en-US-AvaMultilingualNeural"

@@ -318,6 +318,34 @@ Window {
                 onAccepted: mainwindow.send()
             }
         }
+
+        Rectangle {
+            id: dropHighlight
+            width: 248; height: 248
+            radius: width / 2
+            anchors.centerIn: orbShape
+            color: "transparent"
+            border.width: dropArea.containsDrag ? 3 : 0
+            border.color: "#7CE8FF"
+            opacity: bootProgress < 0.7 ? 0.0 : (bootProgress - 0.7) / 0.3
+            visible: dropArea.containsDrag
+            }
+
+        DropArea {
+            id:dropArea
+            anchors.fill: orbShape
+            keys: ["text/uri-list"]
+
+            onDropped: function(drop){
+                if (drop.hasUrls && drop.urls.length > 0){
+                    backend.handle_dropped_file(drop.urls[0].toString())
+                    resultText.text = "File staged in sandbox."
+                    drop.acceptProposedAction()
+                }
+            }
+        }
+
+
     }
 
     function send() {

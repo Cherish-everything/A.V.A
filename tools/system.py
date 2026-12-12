@@ -1,5 +1,6 @@
 import sys
 import subprocess
+import os
 import platform
 import shutil
 import winreg
@@ -31,44 +32,68 @@ def system_maintenance() -> str:
 @tool(scope="app.launch", risk="read")
 def launch_system_application(app_name: str) -> str:
     """
-    Dynamically launches an application by searching system paths, 
-    registry App Paths, or invoking OS shell execution directly.
+    Dynamically launches an application by checking aliases, PATH,
+    common install directories, Windows App Paths, or URI protocols.
     """
     try:
-        clean_app = app_name.lower().strip()
+        clean_app = " ".join(app_name.lower().strip().split())
         current_os = platform.system()
 
-        # Map friendly names to actual system executable commands
         app_aliases = {
             "visual studio code": "code",
             "vscode": "code",
+            "obs": "obs64.exe",
+            "obs studio": "obs64.exe",
         }
         target_app = app_aliases.get(clean_app, clean_app)
 
         if current_os == "Windows":
-            if shutil.which(target_app):
-                subprocess.Popen(target_app, shell=True)
-                return f"Launched application via PATH: '{target_app}'"
+            # 1. Check PATH
+            found_path = shutil.which(target_app)
+            if found_path:
+                subprocess.Popen([found_path], cwd=str(Path(found_path).parent))
+                return f"Launched application via PATH: '{found_path}'"
+
+            # 2. Check common installation paths (for apps like OBS Studio)
+            candidate_paths = [
+                Path(os.environ.get("ProgramFiles", r"C:\Program Files")) / "obs-studio" / "bin" / "64bit" / "obs64.exe",
+                Path(os.environ.get("ProgramFiles(x86)", r"C:\Program Files (x86)")) / "obs-studio" / "bin" / "64bit" / "obs64.exe",
+            ]
+            for exe in candidate_paths:
+                if exe.is_file():
+                    subprocess.Popen([str(exe)], cwd=str(exe.parent))
+                    return f"Launched application from install directory: '{exe}'"
+
+            # 3. Search HKLM and HKCU App Paths
             app_paths_key = r"SOFTWARE\Microsoft\Windows\CurrentVersion\App Paths"
-            try:
-                with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, app_paths_key) as hkey:
-                    index = 0
-                    while True:
-                        try:
-                            subkey_name = winreg.EnumKey(hkey, index)
-                            if target_app in subkey_name.lower():
-                                with winreg.OpenKey(hkey, subkey_name) as subkey:
-                                    exe_path = winreg.QueryValue(subkey, "")
-                                    subprocess.Popen(f'start "" "{exe_path}"', shell=True)
-                                    return f"Launched application via Registry App Paths: '{subkey_name}'."
-                        except OSError:
-                            break
-                        index += 1
-            except Exception:
-                pass
-            target_command = target_app if ":" in target_app else f"{target_app}:"
-            subprocess.Popen(f'start "" "{target_command}"', shell=True)
-            return f"Attempted dynamic launch for: '{app_name}'."
+            search_token = target_app.removesuffix(".exe").lower()
+            for hive in (winreg.HKEY_LOCAL_MACHINE, winreg.HKEY_CURRENT_USER):
+                try:
+                    with winreg.OpenKey(hive, app_paths_key) as hkey:
+                        index = 0
+                        while True:
+                            try:
+                                subkey_name = winreg.EnumKey(hkey, index)
+                                if search_token in subkey_name.lower():
+                                    with winreg.OpenKey(hkey, subkey_name) as subkey:
+                                        exe_path, _ = winreg.QueryValueEx(subkey, "")
+                                        exe_path = os.path.expandvars(exe_path).strip('"')
+                                        if exe_path and Path(exe_path).is_file():
+                                            work_dir = str(Path(exe_path).parent)
+                                            subprocess.Popen([exe_path], cwd=work_dir)
+                                            return f"Launched application via Registry App Paths: '{subkey_name}'."
+                            except OSError:
+                                break
+                            index += 1
+                except OSError:
+                    continue
+
+            # 4. Only treat as a URI protocol if caller passed one explicitly
+            if target_app.endswith(":"):
+                subprocess.Popen(["cmd", "/c", "start", "", target_app], shell=False)
+                return f"Attempted protocol launch for: '{app_name}'."
+
+            return f"Could not locate application '{app_name}' in PATH, standard folders, or App Paths."
 
         elif current_os == "Darwin":
             subprocess.Popen(["open", "-a", app_name])
