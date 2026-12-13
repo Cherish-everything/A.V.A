@@ -17,7 +17,9 @@ is_executing = False
 IDLE_THRESHOLD_SECONDS = 300
 
 def get_idle_duration() -> float:
-    """Returns the number of seconds the user has been idle on Windows."""
+    """Returns idle seconds on Windows, or 0.0 on non-Windows hosts."""
+    if not hasattr(ctypes, "windll"):
+        return 0.0
     class LASTINPUTINFO(ctypes.Structure):
         _fields_ = [("cbSize", ctypes.c_uint), ("dwTime", ctypes.c_uint)]
     lii = LASTINPUTINFO()

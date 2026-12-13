@@ -20,6 +20,7 @@ NOTES_FILE = Path(__file__).parent.parent / "logs" / "telegram_notes.txt"
 REMINDERS_FILE = Path(__file__).parent.parent / "logs" / "reminder.json"
 
 _active_backend = None
+_standalone_history: list[dict] = []
 
 def load_reminders() -> list[dict]:
     if not REMINDERS_FILE.exists():
@@ -280,22 +281,29 @@ async def handle_telegram_chat(update: Update, context: ContextTypes.DEFAULT_TYP
     chat_id = update.effective_chat.id
     await context.bot.send_chat_action(chat_id=chat_id, action="typing")
 
-    if _active_backend:
-        try:
-            answer = await asyncio.to_thread(
-                reply,
-                user_prompt=user_message,
-                history=_active_backend.history,
-                memory_text="",
-                from_telegram=True
-            )
-            
+    history_ref = _active_backend.history if _active_backend else _standalone_history
+
+    try:
+        answer = await asyncio.to_thread(
+            reply,
+            user_prompt=user_message,
+            history=history_ref,
+            memory_text="",
+            from_telegram=True,
+        )
+
+        if _active_backend:
             _active_backend._remember(user_message, answer)
-            
-            if answer:
-                await update.message.reply_text(answer, parse_mode="Markdown")
-        except Exception as e:
-            await update.message.reply_text(f"Error talking to A.V.A core: {e}")
+        else:
+            _standalone_history.append({"role": "user", "content": user_message})
+            if answer is not None:
+                _standalone_history.append({"role": "assistant", "content": answer})
+            del _standalone_history[:-20]
+
+        if answer:
+            await update.message.reply_text(answer, parse_mode="Markdown")
+    except Exception as e:
+        await update.message.reply_text(f"Error talking to A.V.A core: {e}")
 
 async def send_briefing(update: Update, context: ContextTypes.DEFAULT_TYPE):
     chat_id = update.message.chat_id
