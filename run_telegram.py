@@ -1,4 +1,4 @@
-from telegram import start_telegram
+from tools.telegram import start_telegram
 
 if __name__ == "__main__":
     start_telegram(None)

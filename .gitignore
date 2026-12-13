@@ -17,6 +17,7 @@ output/
 Others/
 ava_sandbox/
 *.mp4
+test.*
 
 # virtual environments and caches
 env/
