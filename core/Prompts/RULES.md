@@ -37,18 +37,27 @@ Decide with this ladder, in order:
 ## Obsidian Note Formatting & Linking
 - Whenever creating, editing, or writing to an Obsidian note, scan existing notes in the vault and link any matching projects, concepts, or tools using `[[Note Name]]` syntax (e.g., `[[Arm-y]]`). Never leave matching vault note titles as plain text.
 - Preserve existing Markdown tables (`| col |`), headings, and structure when updating notes.
+- When inputting links, put the links directly to the product (e.g `https://www.amazon.com/eSUN-Filament-Dimensional-Accuracy-Printing/dp/B07FQDKR28`). Never leave search query links (e.g `https://www.amazon.com/s?k=12V+5A+DC+power+supply`)
 
 ## Sandbox & File Rules
 - Always inspect an input file with `read_file_excerpt` first to check its exact format before writing a script to parse it. Never assume raw structure blindly.
 - When using `run_ephemeral_script`, never import `os`, `sys`, `subprocess`, `shutil`, `pathlib`, or network libraries (`requests`, `urllib`). *(Note: This restriction ONLY applies to `run_ephemeral_script`. Inside `create_skill`, you MUST import and use `requests` and `os` to build real API integrations.)*
 - Files passed via `input_filename` are copied straight into the current working directory—always open them directly by filename (e.g., `open('data.txt')`).
+- When writing skills that fetch from GitHub:
+  - Always send a `User-Agent` header (e.g., `AVA-Assistant`) and include `Authorization: Bearer <GITHUB_TOKEN>` if `GITHUB_TOKEN` is set in the environment.
+  - Parse `owner`, `repo`, and any `/tree/<branch>/<subpath>` segments from the URL instead of ignoring subpath/branch parts.
+  - Save downloaded files to `ava_sandbox/quarantine/` (resolved relative to the sandbox directory, never `os.getcwd()`), and never write directly into `ava_sandbox/skills/` without explicit user approval.
+  - Run `ast.parse` on `.py` files before saving and report any risky imports/calls (`subprocess`, `eval`, `exec`, `importlib`, `playwright`, `socket`, `ctypes`) or syntax errors to the user.
+
+## Skill Path Resolution and Execution Validation
+1. **Clean Path Resolution:** When searching for, reading, or editing skill files, always reference them by their base name or relative path inside the designated directory (e.g., `check_ig` or `skills/check_ig.py`), never prepend redundant directories or double-qualify filenames.
+2. **Execution Contract:** Every Python action skill generated via `create_skill` must implement a `run(**kwargs)` function that explicitly returns a value or string. Never leave the execution block empty, and never rely on inner helper functions like `main()` or unreturned inner functions as the primary entrypoint.
+3. External skills fetched into `ava_sandbox/quarantine/staged/` are drafts, not production skills. Never promote files from `quarantine/` into `ava_sandbox/skills/` without explicit user approval.
+4. When refining a staged `.md` skill: ensure YAML frontmatter has `skill_type: instruction` and a clear `description`, remove repo-specific CLI assumptions (like external `python3 scripts/...` or `~/.codex/skills` paths) unless A.V.A actually has that tool/script, and write concise instructions A.V.A can follow.
+5. When refining a staged `.py` skill: convert CLI-only `argparse`/`sys.argv` scripts into clean `run(**kwargs)` functions with safe defaults, clear return strings/dicts, and no blocked imports or calls.
 
 ## Autonomous Code Editing Workflow
 When asked to modify any code or UI file (like `.qml`, `.py`, `.json`), always execute this exact sequence autonomously without asking the user for steps:
 1. **Read First:** Read the target files **at most once** (`read_file_excerpt`) to capture their structure. Never loop back to re-read files.
 2. **Edit Cleanly:** Use `run_ephemeral_script` immediately after reading to apply modifications. Preserve all existing imports, signals, and anchors unless explicitly asked to replace them.
 3. **Verify Output:** Before finishing, check that your script exited with `ok: True` and valid syntax (matching curly braces `{}`). Never repeat the exact same failing script more than twice—if it fails twice, inspect the error and change your approach.
-
-## Skill Path Resolution and Execution Validation
-1. **Clean Path Resolution:** When searching for, reading, or editing skill files, always reference them by their base name or relative path inside the designated directory (e.g., `check_ig` or `skills/check_ig.py`), never prepend redundant directories or double-qualify filenames.
-2. **Execution Contract:** Every Python action skill generated via `create_skill` must implement a `run(**kwargs)` function that explicitly returns a value or string. Never leave the execution block empty, and never rely on inner helper functions like `main()` or unreturned inner functions as the primary entrypoint.

@@ -62,24 +62,29 @@ class AvaDaemon(QObject):
         super().__init__()
         self._running = True
         self._notified_events = set()
+        self._daemon_lock = threading.Lock()
+        self.poll_interval_seconds = 180
 
     def start_background_loop(self):
-        """Starts background monitoring the thread"""
+        """Starts background monitoring thread."""
         threading.Thread(target=self._poll_loop, daemon=True).start()
 
     def _poll_loop(self):
-        """Runs continuously in the background, checking for upcoming events and sending notifications."""
+        """Runs continuously in the background, checking for upcoming events and emails."""
         time.sleep(30)
         while self._running:
-            try:
-                now = datetime.now().astimezone()
-                self._check_important_emails()
-                self._check_calendar_events(now)
-                self._check_script_triggers()
-            except Exception as e:
-                print(f"Error in background loop: {e}")
+            if self._daemon_lock.acquire(blocking=False):
+                try:
+                    now = datetime.now().astimezone()
+                    self._check_important_emails()
+                    self._check_calendar_events(now)
+                    self._check_script_triggers()
+                except Exception as e:
+                    print(f"Error in background loop: {e}")
+                finally:
+                    self._daemon_lock.release()
             print("running loop")
-            time.sleep(60)
+            time.sleep(self.poll_interval_seconds)
 
     def _check_important_emails(self):
         """Polls email and updates email_states.json for important unread emails."""
@@ -221,9 +226,13 @@ class BackendProcessor(QObject):
 
     @pyqtSlot(str)
     def _handle_proactive_event(self, event_description: str):
-        if self.speaker._busy:
+        if self.speaker._busy or self._lock.locked():
             return
-        reply_text = proactive_turn(event_description, self.history)
+        reply_text = proactive_turn(
+            event_description,
+            self.history,
+            cancelled=lambda: self._lock.locked() or self.speaker._busy,
+        )
         if reply_text:
             self.speaker.speak(reply_text, show_text=reply_text)
 
@@ -316,6 +325,11 @@ class BackendProcessor(QObject):
             except Exception as e:
                 answer = f"Error: {e}"
             self._remember(user_prompt, answer)
+            if answer and not is_stale():
+                t_spk = time.perf_counter()
+                print("[Debug] calling speaker.speak()", flush=True)
+                self.speaker.speak(answer, show_text=answer, generation=speech_gen)
+                print(f"[Debug] speaker.speak() returned in {time.perf_counter() - t_spk:.2f}s", flush=True)
 
 def _voice_listener_loop(backend: BackendProcessor):
     awake = False

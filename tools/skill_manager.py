@@ -54,13 +54,16 @@ def create_skill(skill_name: str, skill_type: str, content: str = "", descriptio
         return f"Created instruction skill '{safe_name}.md'"
     
     file_path = SKILLS_DIR / f"{safe_name}.py"
-    
-    # Clean up python_code if A.V.A accidentally included its own def run() wrapper
+
     cleaned_code = python_code.strip()
-    if cleaned_code.startswith("def run("):
-        lines = cleaned_code.splitlines()
-        cleaned_code = "\n".join(lines[1:]).strip()
-        cleaned_code = "\n".join(line[4:] if line.startswith("    ") else line for line in cleaned_code.splitlines())
+    if not cleaned_code:
+        cleaned_code = "def run(**kwargs):\n    return None"
+    elif "def run(" not in cleaned_code:
+        indented_body = "\n".join(
+            f"    {line}" if line.strip() else ""
+            for line in cleaned_code.splitlines()
+        )
+        cleaned_code = f"def run(**kwargs):\n{indented_body}"
 
     rendered = SKILL_TEMPLATE.substitute(
         safe_name=safe_name,
@@ -101,7 +104,8 @@ def execute_skill(skill_name: str, **kwargs) -> str:
             result = skill_module.run(**kwargs)
             
             if isinstance(result, str) and result.startswith("PERMISSION_REQUIRED:"):
-                service = result.split(":")
+                parts = result.split(":", 1)
+                service = parts[1].strip() if len(parts) > 1 and parts[1].strip() else "unknown"
                 return f"A.V.A needs your permission to connect to '{service}'. Please allow it in the UI!"
             
             if result is None:

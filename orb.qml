@@ -319,33 +319,111 @@ Window {
             }
         }
 
+        // Screen-tone dot gradient that follows the cursor while dragging over the orb
+        Canvas {
+            id: dragOverlayCanvas
+            width: 240; height: 240
+            anchors.centerIn: orbShape
+            visible: dropArea.containsDrag
+            opacity: bootProgress < 0.7 ? 0.0 : (bootProgress - 0.7) / 0.3
+
+            property real cursorX: width / 2
+            property real cursorY: height / 2
+            property real toneRadius: 115
+            property real gridStep: 7
+            property real maxDotR: 2.6
+
+            onCursorXChanged: requestPaint()
+            onCursorYChanged: requesbtPaint()
+            onVisibleChanged: if (visible) requestPaint()
+
+            onPaint: {
+                var ctx = getContext("2d")
+                ctx.clearRect(0, 0, width, height)
+
+                ctx.save()
+                ctx.beginPath()
+                ctx.arc(width / 2, height / 2, width / 2, 0, Math.PI * 2)
+                ctx.clip()
+
+                for (var y = gridStep / 2; y < height; y += gridStep) {
+                    var rowShift = (Math.floor(y / gridStep) % 2 === 1) ? (gridStep * 0.5) : 0
+                    for (var x = gridStep / 2 + rowShift; x < width; x += gridStep) {
+                        var dx = x - cursorX
+                        var dy = y - cursorY
+                        var dist = Math.sqrt(dx * dx + dy * dy)
+                        if (dist >= toneRadius) continue
+
+                        var falloff = Math.pow(1.0 - (dist / toneRadius), 1.45)
+                        var r = falloff * maxDotR
+                        if (r < 0.35) continue
+
+                        ctx.beginPath()
+                        ctx.arc(x, y, r, 0, Math.PI * 2)
+                        ctx.fillStyle = "rgba(172, 240, 255, " + (0.22 + falloff * 0.65) + ")"
+                        ctx.fill()
+                    }
+                }
+
+                ctx.restore()
+            }
+        }
+
         Rectangle {
-            id: dropHighlight
-            width: 248; height: 248
+            id: dropBurst
+            width: 240; height: 240
             radius: width / 2
             anchors.centerIn: orbShape
             color: "transparent"
-            border.width: dropArea.containsDrag ? 3 : 0
-            border.color: "#7CE8FF"
-            opacity: bootProgress < 0.7 ? 0.0 : (bootProgress - 0.7) / 0.3
-            visible: dropArea.containsDrag
+            border.width: 4
+            border.color: "#FFFFFF"
+            opacity: 0
+            scale: 1.0
+        }
+
+        ParallelAnimation {
+            id: dropSuccessAnim
+            NumberAnimation {
+                target: dropBurst
+                property: "scale"
+                from: 1.0; to: 1.38
+                duration: 450
+                easing.type: Easing.OutCubic
             }
+            SequentialAnimation {
+                NumberAnimation { target: dropBurst; property: "opacity"; from: 0.0; to: 0.95; duration: 80 }
+                NumberAnimation { target: dropBurst; property: "opacity"; from: 0.95; to: 0.0; duration: 370; easing.type: Easing.OutQuad }
+            }
+            SequentialAnimation {
+                NumberAnimation { target: contentGroup; property: "scale"; to: 0.95; duration: 90; easing.type: Easing.OutQuad }
+                NumberAnimation { target: contentGroup; property: "scale"; to: 1.0; duration: 260; easing.type: Easing.OutBack }
+            }
+        }
 
         DropArea {
-            id:dropArea
+            id: dropArea
             anchors.fill: orbShape
             keys: ["text/uri-list"]
 
-            onDropped: function(drop){
-                if (drop.hasUrls && drop.urls.length > 0){
+            onEntered: function(drag) {
+                dragOverlayCanvas.cursorX = drag.x
+                dragOverlayCanvas.cursorY = drag.y
+            }
+
+            onPositionChanged: function(drag) {
+                dragOverlayCanvas.cursorX = drag.x
+                dragOverlayCanvas.cursorY = drag.y
+            }
+
+            onDropped: function(drop) {
+                if (drop.hasUrls && drop.urls.length > 0) {
                     backend.handle_dropped_file(drop.urls[0].toString())
                     resultText.text = "File staged in sandbox."
+                    dropSuccessAnim.start()
                     drop.acceptProposedAction()
                 }
             }
         }
-
-
     }
 
     function send() {

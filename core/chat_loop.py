@@ -54,7 +54,7 @@ def clean_reply(text: str) -> str:
 
 
 WANTS_DETAIL = (
-    "detail", "explain", "in depth", "full list", "all of", "step by step", 
+    "detail", "explain", "in depth", "full list", "all of", "step by step",
     "tell me", "is nice", "sounds great", "table", "bom", "list", "links", "prices"
 )
 
@@ -98,22 +98,23 @@ def shorten_if_needed(text, user_prompt, tier):
     ], tier="fast")
     return strip_thinking(resp.choices[0].message.content or text)
 
-def proactive_turn(event_description: str, history: list, memory_text: str = "") -> str | None:
-    """Runs a normal LLM turn triggered by a system/background event, 
+def proactive_turn(event_description: str, history: list, memory_text: str = "", cancelled=lambda: False) -> str | None:
+    """Runs a normal LLM turn triggered by a system/background event,
     appending the message to chat history and persisting it to chat_history.jsonl."""
     global is_afk
+    if cancelled():
+        return None
     system_trigger = (
         f"[PROACTIVE SYSTEM TRIGGER — The user did not message you; you are initiating contact "
         f"because of this event: {event_description}. Speak naturally and concisely to the user.]"
     )
-    response = reply(system_trigger, history, memory_text=memory_text)
-    
-    if response:
+    response = reply(system_trigger, history, memory_text=memory_text, cancelled=cancelled)
+
+    if response and not cancelled():
         user_msg = f"[System Event: {event_description}]"
         history.append({"role": "user", "content": user_msg})
         history.append({"role": "assistant", "content": response})
-        
-        # Persist the proactive turn to chat_history.jsonl on disk
+
         try:
             chat_log_write({
                 "time": time.strftime("%Y-%m-%d %H:%M:%S"),
@@ -124,10 +125,10 @@ def proactive_turn(event_description: str, history: list, memory_text: str = "")
             })
         except Exception as e:
             print(f"Failed to write proactive log: {e}")
-        
+
     return response
 
-def reply(user_prompt, history, memory_text="", cancelled=lambda: False, from_telegram = False):
+def reply(user_prompt, history, memory_text="", cancelled=lambda: False, from_telegram=False):
     context = f"Current time: {now()}"
     global is_afk
     if memory_text:
@@ -149,19 +150,26 @@ def reply(user_prompt, history, memory_text="", cancelled=lambda: False, from_te
     schemas = schemas_for(CHAT_GRANT)
 
     seen_calls = set()  # Tracks repeated tool calls to break loops instantly
-
     nudges = 0
+    max_nudges = 1
 
-    for _ in range(15):
+    for step in range(15):
         if cancelled():
             return None
-            
-        # Call model
+
+        t0 = time.perf_counter()
         response = chat(messages, tools=schemas, tier=tier)
+        elapsed = time.perf_counter() - t0
         choice = response.choices[0]
         msg = choice.message
-        
-        # --- LIVE THINKING DISPLAY ---
+        raw_len = len(msg.content or "")
+        tool_count = len(msg.tool_calls or [])
+        print(
+            f"[Timing] chat({tier}) step {step} took {elapsed:.2f}s | "
+            f"finish={choice.finish_reason} | raw_chars={raw_len} | tools={tool_count}",
+            flush=True,
+        )
+
         if hasattr(msg, "content") and msg.content:
             if "<think>" in msg.content or "</think>" in msg.content:
                 print(f"\033[90m[A.V.A Thinking]: {strip_thinking(msg.content)}\033[0m", flush=True)
@@ -172,18 +180,22 @@ def reply(user_prompt, history, memory_text="", cancelled=lambda: False, from_te
         if not msg.tool_calls:
             content = strip_thinking(msg.content or "")
             if not content:
-                print("EMPTY REPLY | finish_reason:", choice.finish_reason)
-                if nudges < 2:
+                print(f"EMPTY REPLY | finish_reason={choice.finish_reason} | raw_chars={raw_len}", flush=True)
+                if nudges < max_nudges:
                     nudges += 1
                     messages.append({"role": "user", "content":
-                        "Your last reply was empty. If the request needs a file change, call "
-                        "edit_sandbox_file or write_sandbox_file now. Otherwise answer the user."})
+                        "Your last reply had no visible text. Reply directly to the user or call the required tool now."})
                     continue
                 content = "I couldn't finish that. Try breaking it into smaller steps."
-            
+
+            t_post = time.perf_counter()
             final_resp = lint_fix(clean_reply(shorten_if_needed(content, user_prompt, tier)))
+            print(f"[Debug] post-process took {time.perf_counter() - t_post:.2f}s", flush=True)
             if is_afk and not from_telegram:
+                t_tg = time.perf_counter()
                 push_to_telegram(final_resp)
+                print(f"[Debug] telegram push took {time.perf_counter() - t_tg:.2f}s", flush=True)
+            print("[Debug] reply() returning", flush=True)
             return final_resp
 
         messages.append(msg)
@@ -191,8 +203,7 @@ def reply(user_prompt, history, memory_text="", cancelled=lambda: False, from_te
         for call in msg.tool_calls:
             raw_name = call.function.name
             name = raw_name.split("<|")[0].strip()
-            
-            # --- LIVE TOOL CALL DISPLAY ---
+
             print(f"\033[36m[Tool Call] Executing -> {name}({call.function.arguments})\033[0m", flush=True)
 
             args_str = call.function.arguments or "{}"
@@ -221,12 +232,14 @@ def reply(user_prompt, history, memory_text="", cancelled=lambda: False, from_te
 
             global is_executing
             is_executing = True
+            t_tool = time.perf_counter()
             try:
                 result = broker.call(name, args, CHAT_GRANT)
             except Exception as e:
                 result = {"error": f"Tool execution failed: {str(e)}"}
             finally:
                 is_executing = False
+            print(f"[Timing] tool '{name}' took {time.perf_counter() - t_tool:.2f}s", flush=True)
 
             messages.append({
                 "role": "tool",
@@ -235,7 +248,6 @@ def reply(user_prompt, history, memory_text="", cancelled=lambda: False, from_te
                 "content": json.dumps({"result": result}, default=str)
             })
 
-    # Exhausted all 10 steps without a final reply
     fallback = "I ran out of steps before finishing. Let's do that update in smaller pieces."
     final_response = lint_fix(clean_reply(fallback))
     if is_afk and not from_telegram:
